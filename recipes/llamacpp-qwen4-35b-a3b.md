@@ -76,7 +76,7 @@ Peak memory at N=4: 39.9 GiB (no speculation) and 43.5 GiB (MTP). The lowest `Me
 
 - `llama-bench` on the Qwen4 main model (5 repetitions): prefill 780.9 tok/s at 512 tokens, 764.4 at 8,192, decode (tg128) 32.2.
 - MTP depth 2, prose: 45.53 tok/s, acceptance 0.645. No gain over depth 1.
-- Qwen4 is 15 to 18% slower than Qwen3.6 on the same build (no speculation 31.6 against 37.0; MTP 45.9 against 55.2), but the control is a Q5 file and Qwen4 is a Q4, so a Q4 Qwen3.6 would probably be a little faster and the true gap a little larger.
+- Qwen4 is 15 to 18% slower than Qwen3.6 on the same build (no speculation 31.6 against 37.0; MTP 45.9 against 55.2), but the control is a Q5 file and Qwen4 is a Q4. A later run the same day on Qwen3.6 `UD-Q4_K_M` (same build and flags, [llama.cpp Qwen3.6 recipe](llamacpp-qwen3.6-35b-a3b.md#results)) gave 40.4 and 58.7, so at matched Q4 Qwen4 is 22% slower on both rows.
 - Prose reply length: Qwen4 stopped at about 583 tokens; Qwen3.6 reached the 1,000-token limit.
 - Output equality: MTP changes greedy text on prose, for both models. At N=4 with MTP, replies vary across repetitions (9 distinct of 20, against 4 of 20 without MTP). These are llama.cpp numerics; we did not look further. Speeds are per token and not affected.
 

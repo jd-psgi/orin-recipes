@@ -1,6 +1,6 @@
-# llama.cpp, Qwen3.6-35B-A3B (UD-Q5_K_XL) on a Jetson AGX Orin 64 GB
+# llama.cpp, Qwen3.6-35B-A3B (UD-Q4_K_M) on a Jetson AGX Orin 64 GB
 
-Mainline llama.cpp with CUDA on sm_87. Two configurations are recorded: a same-day control run with MTP depth 1 (the one to copy today), and the DFlash configuration we served before we moved to TensorFold.
+Mainline llama.cpp with CUDA on sm_87. Two configurations are recorded: the 2026-12-04 runs with MTP depth 1 (the one to copy today; main numbers on `UD-Q4_K_M`, earlier numbers on `UD-Q5_K_XL` kept as secondary), and the DFlash configuration we served before we moved to TensorFold.
 
 Platform: [README](../README.md#hardware-and-platform).
 
@@ -29,11 +29,13 @@ cmake --build build --target llama-server llama-bench -j6
 
 | | |
 |---|---|
-| Model | Qwen3.6-35B-A3B, Unsloth dynamic quant `UD-Q5_K_XL`, text only |
-| File | `Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf`, 27,159,116,064 bytes |
-| sha256 | `9de9a9420f61a0bb59bb2ca1ea170a6a57f6821fa1deec915bcaef523730a919` |
-| Repo and revision | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, revision `b8efbbece76dc9103a6a45b7ed95b26c3932fc5f`. The revision comes from a web lookup after the run; the file size and sha256 match what Hugging Face lists for it. |
-| MTP | the file carries its own MTP head; `--spec-type draft-mtp` needs no second file |
+| Model | Qwen3.6-35B-A3B, Unsloth dynamic quant `UD-Q4_K_M`, text only |
+| File | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`, 22,663,387,424 bytes |
+| sha256 | `0b21525e972670ed59e1812e170b27c26355381f0656ecc4e25617ece7dac58b` |
+| Repo and revision | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, revision `5bc3e238d916f48a861bac2f8a1990a0e9b7e98d`; size and sha256 equal what Hugging Face lists |
+| MTP | the file carries its own MTP block (`nextn_predict_layers` 1, tensors `blk.40.nextn.*`); `--spec-type draft-mtp` needs no second file |
+| Tensor types | routed experts Q4_K gate/up with Q5_K down (37 layers) or Q6_K down (3 layers); attention, DeltaNet and shared expert Q8_0; head Q6_K. About 2.63 GB of weights read per decoded token ([bytes per token](../README.md#bytes-per-token)). |
+| Earlier file (secondary results) | `Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf` from the same repo, 27,159,116,064 bytes, sha256 `9de9a9420f61a0bb59bb2ca1ea170a6a57f6821fa1deec915bcaef523730a919` (listed at revision `5bc3e238` too; first recorded as `b8efbbece76dc9103a6a45b7ed95b26c3932fc5f` from a web lookup) |
 | License | Apache-2.0 (Qwen/Qwen3.6-35B-A3B) |
 
 ## Launch (control run, 2026-12-04)
@@ -42,12 +44,12 @@ N=1 (single slot):
 
 ```bash
 env -i PATH=/usr/bin:/bin HOME=$HOME CUDA_VISIBLE_DEVICES=0 \
-  $LLAMA/build/bin/llama-server -m Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf --alias qwen3.6-35b-a3b \
+  $LLAMA/build/bin/llama-server -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --alias qwen3.6-35b-a3b \
   --host 127.0.0.1 --port 8080 -ngl 99 -fa on -np 1 -c 32768 --jinja --no-webui \
   --spec-type draft-mtp --spec-draft-n-max 1
 ```
 
-Without speculation, drop the last line. N=4 used `-np 4 -c 131072` (32,768 per slot, not unified). The KV cache stayed at its default f16.
+Without speculation, drop the last line. N=4 used `-np 4 -c 131072` (32,768 per slot, not unified). The KV cache stayed at its default f16. The flags are the same for both files; only `-m` changes.
 
 Notes:
 
@@ -88,28 +90,33 @@ RestartSec=5
 
 ## Results
 
-Control run, 2026-12-04, build `017c3a78`, thinking off, greedy, salted (`cache_prompt: false`), median of 5, decode tok/s from `timings.predicted_per_second`:
+`UD-Q4_K_M`, 2026-12-04 matched run, build `017c3a78`, thinking off, greedy, salted (`cache_prompt: false`), median of 5, decode tok/s from `timings.predicted_per_second`. N=4 is `-np 4 -c 131072` with MTP depth 1; the 16k prompt ran on the same 4-slot server, 3 repetitions, `max_tokens` 256, no response format:
 
-<!-- source: run 2026-12-04 07:28-08:03 CST, arms d0 and d1 -->
-| Set | no speculation | MTP depth 1 |
+<!-- source: run 2026-12-04 12:42-13:17 CST, arms l0, l1, l2 -->
+| Metric | no speculation | MTP depth 1 |
 |---|---:|---:|
-| N=1 prose | 37.02 | **55.23** |
+| N=1 prose | 40.41 | **58.66** |
+| MTP draft acceptance, prose | | 0.874 |
+| N=4 prose, per stream / aggregate | not run | 22.93 / **97.7** (acceptance 0.871) |
+| 16k prompt: prefill / TTFT / decode | | 858 tok/s / 18.72 s / 57.4 tok/s |
+| power, mean / peak | N=1 38.2 / 43.5 W | N=1 42.7 / 45.6 W; N=4 40.6 / 46.5 W; 16k 42.6 / 45.4 W |
+| peak memory used (`MemTotal` minus lowest `MemAvailable`) | N=1 27.6 GiB | N=1 28.8 GiB; N=4 29.2 GiB |
+
+In both N=1 prose arms the reply reached the 1,000-token limit. The 16k reply was identical on all 3 repetitions and equal to TensorFold's. The same GGUF ran on Strata-Orin; see the [matched table](../README.md#matched-run-strata-llamacpp-tensorfold).
+
+Secondary, `UD-Q5_K_XL`, same build, flags and prompts (N=1 from the 07:28-08:03 run, N=4 and 16k from the 09:03-09:32 window):
+
+<!-- source: run 2026-12-04 07:28-08:03 CST, arms d0 and d1; window 09:03-09:32 CST, arm l2 -->
+| Metric | no speculation | MTP depth 1 |
+|---|---:|---:|
+| N=1 prose | 37.02 | 55.23 |
 | MTP draft acceptance, prose | | 0.879 |
-| peak memory used (`MemTotal` minus lowest `MemAvailable`) | 29.7 GiB | 30.7 GiB |
+| N=4 prose, per stream / aggregate | not run | 21.08 / 88.4 (acceptance 0.874) |
+| 16k prompt: prefill / TTFT / decode | | 806 tok/s / 19.91 s / 54.2 tok/s |
+| power, mean / peak: N=4; 16k | | 41.5 / 47.0 W; 43.6 / 46.4 W |
+| peak memory used | N=1 29.7 GiB | N=1 30.7 GiB; N=4 32.9 GiB |
 
-In both N=1 prose arms the reply reached the 1,000-token limit.
-
-Matched run, same day and build (`-np 4 -c 131072`, MTP depth 1; 16k prompt on the same 4-slot server, 3 repetitions, `max_tokens` 256, no response format):
-
-<!-- source: run 2026-12-04 09:03-09:32 CST, arm l2 -->
-| Metric | MTP depth 1 |
-|---|---:|
-| N=4 prose, per stream / aggregate | 21.08 / 88.4 (acceptance 0.874) |
-| 16k prompt: prefill / TTFT / decode | 806 tok/s / 19.91 s / 54.2 tok/s |
-| power, mean / peak: N=4; 16k | 41.5 / 47.0 W; 43.6 / 46.4 W |
-| peak memory used, N=4 | 32.9 GiB (undercounts mmap pages) |
-
-The same GGUF ran on Strata-Orin; see the [matched table](../README.md#matched-run-strata-llamacpp-tensorfold).
+Q4 against Q5: +9.2% without speculation, +6.2% with MTP at N=1, +10.5% N=4 aggregate, +6.4% prefill at 16k, and 2 to 4 GiB less memory. The weight bytes read per token fall 9% (2.88 to 2.63 GB), because only the routed experts and the head change between the two files.
 
 Earlier serving configuration (DFlash depth 3, build `79c69f4`, 4 slots, q8_0 KV), measured 2026-11-24 with a different harness (prose with thinking on; not comparable with the table above):
 
@@ -125,12 +132,12 @@ The newer build was the same speed at N=4 (a 4.8% dip on one run, 3-run medians 
 
 ## MTP against DFlash
 
-- On llama.cpp we only ran the two drafters on different days with different harnesses, so there is no matched number. DFlash depth 3 read 55.68 tok/s on the older harness; MTP depth 1 read 55.23 on the 2026-12-04 harness.
+- On llama.cpp we only ran the two drafters on different days with different harnesses, so there is no matched number. DFlash depth 3 read 55.68 tok/s on the older harness; MTP depth 1 read 55.23 on the 2026-12-04 harness (both on `UD-Q5_K_XL`).
 - On TensorFold, same session, same harness, we did compare them: [MTP and DFlash2](tensorfold-qwen3.6-35b-a3b.md#mtp-and-dflash2).
 
 ## Known limits
 
-- Different quant from the TensorFold recipe (Q5 here, 4-bit there), so the TensorFold gap includes fewer bytes read.
+- Both this file and the TensorFold model are 4-bit quants, but this GGUF reads 1.57x the weight bytes per token (2.63 against 1.67 GB), so the TensorFold gap includes fewer bytes read.
 - N=4 was run with MTP only (below); no N=4 run without speculation.
 - Speculation changes greedy text on prose with llama.cpp. The speeds are per token, so the comparison stands.
 - Peak memory excludes weights left in CPU mmap pages, which `MemAvailable` counts as free.

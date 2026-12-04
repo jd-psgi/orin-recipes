@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-04 (update: 4-bit on every engine)
+
+- The matched table now uses Unsloth `UD-Q4_K_M` (with its MTP block) for Strata-Orin and llama.cpp, so every engine runs a 4-bit quant. The run used the same builds, flags and prompts as before, in a second lab window.
+  - N=1 prose with best speculation: TensorFold 104.4, llama.cpp 58.7, Strata-Orin 51.1.
+  - N=4 aggregate: 195.6, 97.7 and 82.8.
+  - TensorFold's lead over llama.cpp is 1.78x at N=1 and 2.00x at N=4, against 1.89x and 2.21x on Q5.
+- New section, bytes per token. `UD-Q4_K_M` keeps attention, DeltaNet and the shared expert at Q8_0, so it reads 2.63 GB of weights per token against TensorFold's 1.67 GB (1.57x), though the file is only 1.08x the size.
+- The Q5 results are kept as a secondary table in the README and in both GGUF recipes.
+- llama.cpp and Strata recipes now give the Q4 file, its hash and revision, tensor types, tokenizer pack and results.
+- Watt cells filled for llama.cpp at N=1 and for TensorFold at N=1 (a post-window check that read 104.2 tok/s).
+- The Qwen4 recipe states the gap at matched Q4: Qwen4 is 22% slower than Qwen3.6 on llama.cpp.
+
 ## 2026-12-04 (update: matched run)
 
 - TensorFold drafting-off cell filled: N=1 prose 52.86 tok/s off against 103.90 on (MTP 1.97x), 16k off single sample 1,762 tok/s prefill, 9.11 s TTFT, 45.7 tok/s decode. The "not measured" gap is removed.
