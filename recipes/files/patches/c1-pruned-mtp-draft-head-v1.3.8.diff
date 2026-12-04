@@ -1,0 +1,281 @@
+--- a/zig/kernels/cuda/qwen35_keep.cu
++++ b/zig/kernels/cuda/qwen35_keep.cu
+@@ -30,6 +30,16 @@
+     for (int i = 0; i < PT; i++) st[i] = state[i];
+ }
+ 
++// pruned draft head (c1): the full-vocabulary row of a pruned row's scores, -inf for tokens the draft head does not hold.
++extern "C" __global__ void tf_q35k_gather(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst,
++                                          const int* __restrict__ col, int vocab, int k) {
++    const size_t r = blockIdx.x;
++    for (int v = blockIdx.y * blockDim.x + threadIdx.x; v < vocab; v += gridDim.y * blockDim.x) {
++        const int c = col[v];
++        dst[r * vocab + v] = c >= 0 ? src[r * k + c] : __float2bfloat16_rn(-INFINITY);
++    }
++}
++
+ // Pending kept rows 0..n-1 into each linear layer's recurrence in order, with tf_q35k_apply's fp32 steps.
+ extern "C" __global__ void __launch_bounds__(128) tf_q35k_apply_pend(Geo geo, Seg sg, int n) {
+     const int NK = geo.nk, NV = geo.nv;
+--- a/zig/src/families/qwen3_5/cuda_draft_head.zig
++++ b/zig/src/families/qwen3_5/cuda_draft_head.zig
+@@ -0,0 +1,77 @@
++//! A pruned copy of the lm_head for the MTP's draft passes (TF_QWEN_DRAFT_HEAD_K=n, unset: off). Verify keeps the full
++//! head, so a kept token cannot change; only how often a draft is accepted can. The draft vocabulary is the first n ids of
++//! an embedded ranking plus every special token; the pruned logits are gathered back into the full-vocabulary row (-inf
++//! elsewhere), so every draw kernel and its keyed noise still see global token ids.
++const std = @import("std");
++const platform = @import("sys");
++
++const ranking = @embedFile("draft_rank_c1.txt");
++/// Ids from here up are special and added tokens: always in the draft vocabulary.
++const special_from: u32 = 248000;
++/// TF_QWEN_DRAFT_HEAD_K at or above this is upstream's span form: the first (K - this) ids.
++const span_flag: u64 = 1 << 20;
++
++pub fn want() usize {
++    return platform.environment.read(u64, "TF_QWEN_DRAFT_HEAD_K", 0) catch 0;
++}
++
++var cache: ?[]const u32 = null;
++
++/// The draft vocabulary, ascending (empty when off); built once, at startup, before any stream runs.
++pub fn ids(vocab: usize) []const u32 {
++    if (cache) |c| return c;
++    const out = select(std.heap.page_allocator, ranking, want(), vocab) catch &.{};
++    cache = out;
++    return out;
++}
++
++/// `n` of 0: none. `n` >= span_flag: ids 0 .. n - span_flag - 1. Otherwise the first `n` ids of `text` (one a line) below `vocab`.
++/// Either way every special token (>= special_from) is added, and the result is sorted ascending without repeats.
++pub fn select(gpa: std.mem.Allocator, text: []const u8, n: u64, vocab: usize) ![]const u32 {
++    var out: std.ArrayList(u32) = .empty;
++    if (n == 0) return try out.toOwnedSlice(gpa);
++    const seen = try gpa.alloc(bool, vocab);
++    defer gpa.free(seen);
++    @memset(seen, false);
++    if (n >= span_flag) {
++        var i: u32 = 0;
++        while (i < @min(n - span_flag, vocab)) : (i += 1) {
++            seen[i] = true;
++            try out.append(gpa, i);
++        }
++    } else {
++        var it = std.mem.tokenizeScalar(u8, text, '\n');
++        while (it.next()) |line| {
++            if (out.items.len >= n) break;
++            const id = std.fmt.parseInt(u32, line, 10) catch continue;
++            if (id >= vocab or seen[id]) continue;
++            seen[id] = true;
++            try out.append(gpa, id);
++        }
++    }
++    var s: usize = special_from;
++    while (s < vocab) : (s += 1) if (!seen[s]) try out.append(gpa, @intCast(s));
++    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
++    return try out.toOwnedSlice(gpa);
++}
++
++test "select: a ranking prefix, an id span, both with the special tokens, ascending and unique" {
++    const gpa = std.testing.allocator;
++    const text = "7\n3\n7\n250\n1\nx\n9\n";
++    const a = try select(gpa, text, 3, 248010);
++    defer gpa.free(a);
++    const want_a = [_]u32{ 3, 7, 250 } ++ range(248000, 248010);
++    try std.testing.expectEqualSlices(u32, &want_a, a);
++    const b = try select(gpa, text, span_flag + 4, 248003);
++    defer gpa.free(b);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 248000, 248001, 248002 }, b);
++    const c = try select(gpa, text, 0, 248010);
++    defer gpa.free(c);
++    try std.testing.expectEqual(@as(usize, 0), c.len);
++}
++
++fn range(comptime lo: u32, comptime hi: u32) [hi - lo]u32 {
++    var r: [hi - lo]u32 = undefined;
++    for (&r, lo..) |*x, v| x.* = @intCast(v);
++    return r;
++}
+--- a/zig/src/families/qwen3_5/cuda_engine.zig
++++ b/zig/src/families/qwen3_5/cuda_engine.zig
+@@ -112,6 +112,9 @@
+     tfq3: ?*tfq3w.Kit = null, // TFQ3 checkpoint kernels and shards (g.tfq3)
+     tfq5: ?*tfq5w.Kit = null, // TFQ5 checkpoint kernels and shards (g.tfq5)
+     head: Proj,
++    head_draft: ?Proj = null, // the draft passes' pruned head (cuda_draft_head.zig)
++    draft_col: u64 = 0, // int a vocabulary id: its pruned column, or -1
++    draft_k: usize = 0,
+     final_norm: u64,
+     mhc: @import("cuda_mhc.zig").Runtime,
+     layers: []Layer,
+@@ -197,6 +200,9 @@
+         e.mlp = null;
+         e.taught = 0;
+         e.kit = null;
++        e.head_draft = null;
++        e.draft_col = 0;
++        e.draft_k = 0;
+         e.tfq3 = null;
+         e.tfq5 = null;
+         e.d = d;
+--- a/zig/src/families/qwen3_5/cuda_layers.zig
++++ b/zig/src/families/qwen3_5/cuda_layers.zig
+@@ -82,7 +82,7 @@
+ };
+ 
+ /// qwen35_keep.cu's kernels (Cache.keep).
+-pub const Keeps = struct { apply: cuda.Function, apply_pend: cuda.Function, conv: cuda.Function, compact: cuda.Function };
++pub const Keeps = struct { apply: cuda.Function, apply_pend: cuda.Function, conv: cuda.Function, compact: cuda.Function, gather: cuda.Function };
+ 
+ /// qwen35_kv8.cu's kernels: the cache writes, attention reads and keep's moves over e4m3 rows (--kv-cache fp8).
+ pub const Kv8 = struct { rope: cuda.Function, attn_partial: cuda.Function, attn_rows: cuda.Function, attn_rows_join: cuda.Function, attn_partial8_whole: cuda.Function, attn_rows8_whole: cuda.Function, compact: cuda.Function };
+--- a/zig/src/families/qwen3_5/cuda_mtp.zig
++++ b/zig/src/families/qwen3_5/cuda_mtp.zig
+@@ -68,6 +68,7 @@
+     att: u64,
+     xs: u64, // f32 group sums for the projections
+     logits: u64, // max_lanes rows
++    plogits: u64, // max_lanes rows of the pruned draft head's scores
+     words: u64, // u32 logprob words a lane row
+     picks: u64, // u32 zeros: the logprob rows' pick (unused)
+     lane_state: u64, // each tree lane's normed output
+@@ -120,7 +121,7 @@
+         try weights.validateGeometry(e.g);
+         const d = try gpa.create(Mtp);
+         errdefer gpa.destroy(d);
+-        d.* = .{ .gpa = gpa, .io = io, .e = e, .w = undefined, .mod = undefined, .dmod = undefined, .fns = undefined, .ring_fns = undefined, .scratch = undefined, .capacity = capacity, .depth = requested_depth orelse types.default_depth, .tap = .{@intCast(e.g.layers - 1)}, .taps_in = 0, .hin = 0, .hn = 0, .emb = 0, .en = 0, .h = 0, .r = 0, .x = 0, .qraw = 0, .q = 0, .kraw = 0, .kb = 0, .vb = 0, .att = 0, .xs = 0, .logits = 0, .words = 0, .picks = 0, .lane_state = 0, .lane_k = 0, .lane_v = 0, .anc = 0, .ids = 0, .tok = 0, .staged = undefined, .tab = 0 };
++        d.* = .{ .gpa = gpa, .io = io, .e = e, .w = undefined, .mod = undefined, .dmod = undefined, .fns = undefined, .ring_fns = undefined, .scratch = undefined, .capacity = capacity, .depth = requested_depth orelse types.default_depth, .tap = .{@intCast(e.g.layers - 1)}, .taps_in = 0, .hin = 0, .hn = 0, .emb = 0, .en = 0, .h = 0, .r = 0, .x = 0, .qraw = 0, .q = 0, .kraw = 0, .kb = 0, .vb = 0, .att = 0, .xs = 0, .logits = 0, .plogits = 0, .words = 0, .picks = 0, .lane_state = 0, .lane_k = 0, .lane_v = 0, .anc = 0, .ids = 0, .tok = 0, .staged = undefined, .tab = 0 };
+         if (requested_depth == null) {
+             d.depth = try platform.environment.read(u32, "TF_MTP_DRAFTS", types.default_depth);
+         }
+--- a/zig/src/families/qwen3_5/cuda_mtp_coupled_rig.zig
++++ b/zig/src/families/qwen3_5/cuda_mtp_coupled_rig.zig
+@@ -186,6 +186,7 @@
+             .att = 0,
+             .xs = 0,
+             .logits = 0,
++            .plogits = 0,
+             .words = 0,
+             .picks = 0,
+             .lane_state = 0,
+--- a/zig/src/families/qwen3_5/cuda_mtp_draw.zig
++++ b/zig/src/families/qwen3_5/cuda_mtp_draw.zig
+@@ -31,7 +31,10 @@
+     const rows = specs.len;
+     if (rows == 0) return;
+     const e = d.e;
+-    try d.proj(e.head, input, d.logits, rows);
++    if (e.head_draft) |h| {
++        try d.proj(h, input, d.plogits, rows);
++        try e.run(e.keeps.gather, .{ rows, (e.g.vocab + 255) / 256, 1 }, .{ 256, 1, 1 }, .{ d.plogits, d.logits, e.draft_col, @as(c_int, @intCast(e.g.vocab)), @as(c_int, @intCast(e.draft_k)) });
++    } else try d.proj(e.head, input, d.logits, rows);
+     var any_sampled = false;
+     for (specs) |s| any_sampled = any_sampled or ruleOf(s) != null;
+     if (!any_sampled) {
+--- a/zig/src/families/qwen3_5/cuda_mtp_memory.zig
++++ b/zig/src/families/qwen3_5/cuda_mtp_memory.zig
+@@ -11,7 +11,7 @@
+ 
+ pub const scratch_fields = .{
+     "taps_in", "hin",   "hn",         "emb",    "en",     "h",   "r",   "x",
+-    "qraw",    "q",     "kraw",       "kb",     "vb",     "att", "xs",  "logits",
++    "qraw",    "q",     "kraw",       "kb",     "vb",     "att", "xs",  "logits", "plogits",
+     "words",   "picks", "lane_state", "lane_k", "lane_v", "anc", "ids", "tok",
+     "rules",   "meta",  "chain_tok",  "tab",
+ };
+@@ -70,6 +70,7 @@
+         try arrayBytes(R, aw, 2),
+         try arrayBytes(R, @max(g.hidden, aw, g.intermediate) / 64, 4),
+         try arrayBytes(L, g.vocab, 2),
++        try arrayBytes(L, @import("cuda_draft_head.zig").ids(g.vocab).len, 2),
+         try arrayBytes(L, lp_words, 4),
+         try arrayBytes(L, 1, 4),
+         try arrayBytes(L, g.hidden, 2),
+--- a/zig/src/families/qwen3_5/cuda_weights.zig
++++ b/zig/src/families/qwen3_5/cuda_weights.zig
+@@ -20,6 +20,7 @@
+ const DeviceBuffer = cuda.DeviceBuffer;
+ const aligned = engine.aligned;
+ const head_dim = geometry.head_dim;
++const draft_head = @import("cuda_draft_head.zig");
+ 
+ /// The packed tiles' bytes of an n-by-k projection of `bits` codes (qlinear's words, scales and biases).
+ pub fn packedBytes(n: usize, k: usize, bits: u8) usize {
+@@ -31,6 +32,40 @@
+     return aligned(l.words) + 2 * aligned(l.scales);
+ }
+ 
++/// the pruned draft head's packed rows and its column table (0 when TF_QWEN_DRAFT_HEAD_K is unset).
++fn draftHeadBytes(g: Geometry) usize {
++    const n = draft_head.ids(g.vocab).len;
++    return if (n == 0) 0 else packedBytes(n, g.hidden, g.bits.head) + aligned(g.vocab * 4);
++}
++
++/// rows `ids` of the lm_head, packed as their own projection, and the vocabulary-to-column table.
++fn loadDraftHead(e: *Engine, ck: *core.Checkpoint, stage: *DeviceBuffer) !void {
++    const g = e.g;
++    const sel = draft_head.ids(g.vocab);
++    if (sel.len == 0) return;
++    if (servedBits(g.bits.head) != 4 or g.bits.head != 4) return error.UnsupportedDraftHead;
++    var buf: [160]u8 = undefined;
++    var parts: [3][]u8 = undefined;
++    var taken: usize = 0;
++    defer for (parts[0..taken]) |p| e.gpa.free(p);
++    const specs = [_]struct { []const u8, core.checkpoint.DType, usize }{ .{ "weight", .u32, g.hidden * 4 / 32 }, .{ "scales", .bf16, g.hidden / 64 }, .{ "biases", .bf16, g.hidden / 64 } };
++    for (specs, &parts) |p, *part| {
++        const t = try ck.expect(try std.fmt.bufPrint(&buf, "language_model.lm_head.{s}", .{p[0]}), p[1], &.{ g.vocab, p[2] });
++        const row = p[2] * (if (p[1] == .u32) @as(usize, 4) else 2);
++        part.* = try e.gpa.alloc(u8, sel.len * row);
++        taken += 1;
++        for (sel, 0..) |id, i| @memcpy(part.*[i * row ..][0..row], t.bytes[@as(usize, id) * row ..][0..row]);
++    }
++    e.head_draft = try packLinear(e, e, stage, .{ parts[0], parts[1], parts[2] }, sel.len, g.hidden);
++    const col = try e.gpa.alloc(i32, g.vocab);
++    defer e.gpa.free(col);
++    @memset(col, -1);
++    for (sel, 0..) |id, i| col[id] = @intCast(i);
++    e.draft_col = try upload(e, std.mem.sliceAsBytes(col));
++    e.draft_k = sel.len;
++    std.log.info("qwen3_5 draft head: {d} of {d} vocabulary rows", .{ sel.len, g.vocab });
++}
++
+ /// The checkpoint's own bytes of an n-by-k projection of `bits` codes: words, then its scales and biases.
+ pub fn rawBytes(n: usize, k: usize, bits: u8) usize {
+     return n * k * bits / 8 + 2 * (n * k / 64 * 2);
+@@ -75,6 +110,7 @@
+     if (g.embeds) t += if (mo) aligned(g.vocab * g.hidden * 2) else embedBytes(g);
+     if (g.heads) t += if (mo) modelopt.packedBytes(g.vocab, g.hidden, g.kinds.head) else packedBytes(g.vocab, g.hidden, g.bits.head);
+     if (g.heads) t += aligned(g.hidden * 2); // the final norm
++    if (g.heads and !mo and !g.tied and g.whole == 0) t += draftHeadBytes(g);
+     for (g.first..g.first + g.layers) |i| {
+         t += @import("loop_weights.zig").bytes(g, i);
+         t += 2 * aligned(g.hidden * 2);
+@@ -379,6 +415,7 @@
+         e.embed_b = try tensor(e, ck, "{s}embed_tokens.biases", .{m}, .bf16, &.{ g.vocab, g.hidden / 64 });
+         e.head = if (g.tied) try linear(e, e, ck, stage, m, "embed_tokens", g.vocab, g.hidden, g.bits.head) else try linear(e, e, ck, stage, "language_model.", "lm_head", g.vocab, g.hidden, g.bits.head);
+     }
++    if (g.heads and !mo and !g.tied and g.whole == 0) try loadDraftHead(e, ck, stage);
+     // a plain BF16 checkpoint keeps HF's raw w: its norm kernels (the _shift ones) scale by 1 + w in FP32
+     const shift = mo and !g.bf16;
+     if (g.heads) e.final_norm = try normVec(e, ck, shift, "{s}norm.weight", .{m}, .bf16, &.{g.hidden});
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -109,6 +109,7 @@
+     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },
+     .{ .name = "TENSORFOLD_HIP_MEMORY_LIMIT_GB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission still fits its byte count in a 64-bit size)" },
+     .{ .name = "TF_QWEN_KEEP_LATE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_QWEN_DRAFT_HEAD_K", .scope = .cuda, .kind = .size, .min = 1, .max = 2097152, .forms = "draft head rows from the embedded ranking, or 1048576 + n for the first n ids (unset: off)" },
+     .{ .name = "TF_Q35_GROUP_PROJ", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 groups same-input ModelOpt decode projections in one launch; default 0)" },
+     .{ .name = "TF_QWEN_KV_PAGE_TEST", .scope = .cuda, .kind = .size, .min = 1, .max = 2147483647, .forms = "a whole page size from 1 to 2147483647 (unset: off)" },
+     .{ .name = "TF_QWEN_KV_SNAPSHOT_GPU", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps shared-prefix snapshots on the device)" },
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -111,6 +111,7 @@
+     .{ .name = "TF_MTP_DRAFTS", .raw = "0", .n = 0 },
+     .{ .name = "TF_QWEN_KEEP_LATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_QWEN_KEEP_LATE", .raw = "1", .n = 1 },
++    .{ .name = "TF_QWEN_DRAFT_HEAD_K", .raw = "49152", .n = 49152 },
+     .{ .name = "TF_QWEN_PDL", .raw = "0", .n = 0 },
+     .{ .name = "TF_QWEN_PDL", .raw = "1", .n = 1 },
+     .{ .name = "TF_QWEN_DECODE_W2", .raw = "0", .n = 0 },
